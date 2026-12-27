@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         XTimeline Guard
-// @version      1.1.0
+// @version      1.1.1
 // @match        https://x.com/*
 // @run-at       document-start
 // @grant        unsafeWindow
@@ -12,7 +12,7 @@
 const XTG = (function () {
   'use strict';
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
   const PAGE = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
   let bridgeError = null;
   let NATIVE_FETCH;
@@ -34,8 +34,6 @@ const XTG = (function () {
     byAuthorId: new Map(),
     bySn: new Map(),
     promotedIds: new Set(),
-    hiddenTweets: new Set(),
-    hiddenAuthors: new Set(),
     batches: 0,
     uniqueTweets: 0,
     duplicates: 0,
@@ -171,7 +169,7 @@ XTG.classify = (function () {
     return { kind: 'other', op: null, path: path, forYou: false };
   }
 
-  return { classify: classify, isForYouOp: isForYouOp };
+  return { classify: classify };
 })();
 
 XTG.capture = (function (core, cls) {
@@ -205,7 +203,7 @@ XTG.capture = (function (core, cls) {
       bio: (ur.profile_bio && ur.profile_bio.description) || '',
       followers: counts.followers != null ? counts.followers : null,
       following: counts.following != null ? counts.following : null,
-      blue: !!ver.is_blue_verified,
+      blue: !!(ur.is_blue_verified || ver.is_blue_verified),
     };
   }
 
@@ -297,8 +295,7 @@ XTG.capture = (function (core, cls) {
     });
     if (added > 0) {
       try {
-        const info = cls.classify(url);
-        if (XTG.engine && typeof XTG.engine.onBatch === 'function') XTG.engine.onBatch(info.op || '', fresh);
+        if (XTG.engine && typeof XTG.engine.onBatch === 'function') XTG.engine.onBatch(fresh);
       } catch (e) {}
     }
   }
@@ -334,11 +331,68 @@ XTG.capture = (function (core, cls) {
       }
       return promise;
     };
+    if (!canBridge()) return { ok: false, stage: 'install', error: 'exportFunction unavailable' };
     try {
-      if (page !== window && typeof exportFunction !== 'function') {
-        return { ok: false, stage: 'install', error: 'exportFunction unavailable' };
+      page.fetch = exported(wrapper);
+      return { ok: true, mode: page === window ? 'page' : 'exported' };
+    } catch (e) {
+      return { ok: false, stage: 'install', error: String(e) };
+    }
+  }
+
+  function exported(fn) {
+    return typeof exportFunction === 'function' ? exportFunction(fn, page) : fn;
+  }
+
+  function canBridge() {
+    return page === window || typeof exportFunction === 'function';
+  }
+
+  function handleXhr(xhr, url) {
+    try {
+      if (!xhr || xhr.status < 200 || xhr.status >= 300) return;
+      if (xhr.responseType === 'json') {
+        if (xhr.response) processHome(JSON.stringify(xhr.response), 'xhr', url);
+        return;
       }
-      page.fetch = typeof exportFunction === 'function' ? exportFunction(wrapper, page) : wrapper;
+      if (xhr.responseType && xhr.responseType !== 'text') return;
+      const text = xhr.responseText;
+      if (text) processHome(text, 'xhr', url);
+    } catch (e) {}
+  }
+
+  function hookXhr() {
+    const XHR = page.XMLHttpRequest;
+    if (!XHR || !XHR.prototype) return { ok: false, stage: 'read', error: 'XMLHttpRequest unavailable' };
+    const proto = XHR.prototype;
+    const origOpen = proto.open;
+    const origHeader = proto.setRequestHeader;
+    if (typeof origOpen !== 'function') return { ok: false, stage: 'read', error: 'open unavailable' };
+    if (!canBridge()) return { ok: false, stage: 'install', error: 'exportFunction unavailable' };
+    const open = function (method, url) {
+      let href = '';
+      try { href = String(url == null ? '' : url); } catch (e) {}
+      try {
+        const info = cls.classify(href);
+        if (info.forYou) {
+          this.addEventListener('load', exported(function () { handleXhr(this, href); }));
+        } else if (info.kind === 'graphql') {
+          state.otherRequests += 1;
+        }
+      } catch (e) {}
+      return origOpen.call(this, ...arguments);
+    };
+    const setHeader = function (name, value) {
+      try {
+        const h = {};
+        h[String(name)] = String(value);
+        core.readHeaders(h);
+      } catch (e) {}
+      return origHeader.call(this, name, value);
+    };
+    try {
+      proto.open = exported(open);
+      proto.setRequestHeader = exported(setHeader);
       return { ok: true, mode: page === window ? 'page' : 'exported' };
     } catch (e) {
       return { ok: false, stage: 'install', error: String(e) };
@@ -346,12 +400,12 @@ XTG.capture = (function (core, cls) {
   }
 
   function install() {
-    let report;
-    try {
-      report = hookFetch();
-    } catch (e) {
-      report = { ok: false, stage: 'hookFetch', error: String(e) };
-    }
+    const attempt = function (fn, stage) {
+      try { return fn(); } catch (e) { return { ok: false, stage: stage, error: String(e) }; }
+    };
+    const fetchReport = attempt(hookFetch, 'hookFetch');
+    const xhrReport = attempt(hookXhr, 'hookXhr');
+    const report = { ok: !!(fetchReport.ok || xhrReport.ok), fetch: fetchReport, xhr: xhrReport };
     send('capture', report);
     return report;
   }
@@ -368,11 +422,11 @@ XTG.hide = (function (core) {
   const PH_ATTR = 'data-xtg-ph';
   const AD_MARKER = '[data-testid="placementTracking"]';
   const CELL_SELECTOR = '[data-testid="cellInnerDiv"]';
-  const hiddenAds = new Set();
-  const trackedAdKeys = new Set();
-  const ignoredAdKeys = new Set();
   const cellPrev = new WeakMap();
-  let revealed = new Set();
+  const hiddenTweets = new Set();
+  const hiddenAuthors = new Set();
+  const hiddenAdKeys = new Set();
+  const revealed = new Set();
 
   function isMainArticle(article) {
     if (!article) return false;
@@ -386,6 +440,13 @@ XTG.hide = (function (core) {
       if (imgs[i].closest('article') !== article) continue;
       const alt = imgs[i].getAttribute('alt');
       if (alt) return alt.slice(1);
+    }
+    const avatars = article.querySelectorAll('[data-testid^="UserAvatar-Container-"]');
+    for (let i = 0; i < avatars.length; i++) {
+      if (avatars[i].closest('article') !== article) continue;
+      const id = avatars[i].getAttribute('data-testid') || '';
+      const handle = id.slice('UserAvatar-Container-'.length);
+      if (/^[A-Za-z0-9_]{1,15}$/.test(handle)) return handle;
     }
     return null;
   }
@@ -434,9 +495,8 @@ XTG.hide = (function (core) {
     return !!(article && article.closest && article.closest(AD_MARKER));
   }
 
-  function adKey(article) {
-    const text = String(article.textContent || '').replace(/\d+(?:[.,]\d+)*/g, '').replace(/\s+/g, ' ').trim();
-    return (authorSN(article) || '') + '\u001f' + text;
+  function adText(article) {
+    return String(article.textContent || '').replace(/\d+(?:[.,]\d+)*/g, '').replace(/\s+/g, ' ').trim();
   }
 
   function adWrap(article) {
@@ -448,6 +508,45 @@ XTG.hide = (function (core) {
       node = node.parentElement;
     }
     return node.parentElement === cell ? node : wrap;
+  }
+
+  function findHandleAnchor(article, sn) {
+    const nodes = article.querySelectorAll('a, span');
+    const want = '@' + sn;
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (el.children.length > 0) continue;
+      if ((el.textContent || '').trim() !== want) continue;
+      const anchor = el.closest('a') || el;
+      if (anchor.closest('article') !== article) continue;
+      return anchor;
+    }
+    return null;
+  }
+
+  function inspect(article) {
+    const entry = {
+      article: article,
+      main: isMainArticle(article),
+      ad: false,
+      sn: null,
+      id: null,
+      wrap: article ? article.parentElement : null,
+      adWrap: null,
+      anchor: null,
+      adKey: '',
+    };
+    if (!entry.main) return entry;
+    entry.ad = isAdArticle(article);
+    entry.sn = authorSN(article);
+    entry.id = entry.sn ? primaryStatusId(article, entry.sn) : null;
+    entry.adWrap = adWrap(article);
+    entry.anchor = entry.sn ? findHandleAnchor(article, entry.sn) : null;
+    const promoted = !!(entry.id && state.promotedIds.has(String(entry.id)));
+    if (entry.ad || promoted) {
+      entry.adKey = entry.id ? 't:' + entry.id : 'k:' + (entry.sn || '') + '\u001f' + adText(article);
+    }
+    return entry;
   }
 
   function markHidden(article) {
@@ -512,6 +611,7 @@ XTG.hide = (function (core) {
     wrap.style.setProperty('margin-top', '0', 'important');
     wrap.style.setProperty('margin-bottom', '0', 'important');
     wrap.style.setProperty('overflow', 'hidden', 'important');
+    wrap.style.setProperty('opacity', '0', 'important');
     wrap.style.setProperty('pointer-events', 'none', 'important');
   }
 
@@ -537,29 +637,39 @@ XTG.hide = (function (core) {
     unmarkAll();
   }
 
+  function collapseResidues() {
+    if (!hiddenAdKeys.size) return 0;
+    const cells = document.querySelectorAll(CELL_SELECTOR);
+    let count = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (cell.querySelector('article')) continue;
+      const wrap = cell.firstElementChild;
+      if (!wrap || wrap.hasAttribute(CELL_ATTR)) continue;
+      if (String(cell.textContent || '').trim()) continue;
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 100 || rect.height > 2.5) continue;
+      hideCell(wrap);
+      count += 1;
+    }
+    return count;
+  }
+
   function apply() {
     if (!core.forYouActive()) return 0;
-    const cfg = XTG.settings.get();
-    const adEnabled = cfg.mode !== 'off' && cfg.hidePromoted;
+    const policy = XTG.policy.get();
     const articles = document.querySelectorAll('article');
     let count = 0;
     for (let i = 0; i < articles.length; i++) {
       const article = articles[i];
-      if (!isMainArticle(article)) continue;
-      const sn = authorSN(article);
-      const id = state.hiddenTweets.size ? primaryStatusId(article, sn) : null;
-      const wrap = article.parentElement;
-      const adCell = adWrap(article);
-      const adCard = isAdArticle(article);
-      const knownById = !!(id && hiddenAds.has(id));
-      const stableKey = adCard ? adKey(article) : '';
-      if (adCard) {
-        if (adEnabled && hiddenAds.size > 0 && !ignoredAdKeys.has(stableKey)) trackedAdKeys.add(stableKey);
-        else if (!adEnabled && !trackedAdKeys.has(stableKey)) ignoredAdKeys.add(stableKey);
-      }
-      const isAd = adCard ? (knownById || (hiddenAds.size > 0 && trackedAdKeys.has(stableKey))) : knownById;
-      const hidden = isAd || !!(sn && state.hiddenAuthors.has(sn)) || !!(id && state.hiddenTweets.has(id));
-      const key = id ? 't:' + id : (sn ? 'a:' + sn : null);
+      const entry = inspect(article);
+      if (!entry.main) continue;
+      const wrap = entry.wrap;
+      const adCell = entry.adWrap || wrap;
+      if (entry.adKey && policy.hideAds) hiddenAdKeys.add(entry.adKey);
+      const adHidden = !!(entry.adKey && hiddenAdKeys.has(entry.adKey));
+      const hidden = adHidden || !!(entry.sn && hiddenAuthors.has(entry.sn)) || !!(entry.id && hiddenTweets.has(entry.id));
+      const key = entry.id ? 't:' + entry.id : (entry.sn ? 'a:' + entry.sn : null);
 
       if (!hidden) {
         markVisible(article);
@@ -570,7 +680,7 @@ XTG.hide = (function (core) {
         continue;
       }
 
-      if (isAd) {
+      if (adHidden) {
         if (key) revealed.delete(key);
         markHidden(article);
         removePlaceholder(wrap);
@@ -578,7 +688,7 @@ XTG.hide = (function (core) {
           removePlaceholder(adCell);
           showCell(wrap);
         }
-        hideCell(adCell || wrap);
+        hideCell(adCell);
         count += 1;
         continue;
       }
@@ -594,25 +704,23 @@ XTG.hide = (function (core) {
       ensurePlaceholder(wrap, key);
       count += 1;
     }
-    return count;
+    return count + collapseResidues();
   }
 
   function hideTweet(tweetId) {
-    state.hiddenTweets.add(String(tweetId));
+    hiddenTweets.add(String(tweetId));
     return apply();
   }
 
   function hideAd(tweetId) {
-    const id = String(tweetId);
-    state.hiddenTweets.add(id);
-    hiddenAds.add(id);
+    hiddenAdKeys.add('t:' + String(tweetId));
     return apply();
   }
 
   function unhideTweet(tweetId) {
     const id = String(tweetId);
-    state.hiddenTweets.delete(id);
-    hiddenAds.delete(id);
+    hiddenTweets.delete(id);
+    hiddenAdKeys.delete('t:' + id);
     return apply();
   }
 
@@ -627,14 +735,14 @@ XTG.hide = (function (core) {
   function hideAuthor(key) {
     const sn = resolveAuthor(key);
     if (!sn) return -1;
-    state.hiddenAuthors.add(sn);
+    hiddenAuthors.add(sn);
     return apply();
   }
 
   function unhideAuthor(key) {
     const sn = resolveAuthor(key);
     if (!sn) return -1;
-    state.hiddenAuthors.delete(sn);
+    hiddenAuthors.delete(sn);
     return apply();
   }
 
@@ -642,10 +750,10 @@ XTG.hide = (function (core) {
     const articles = document.querySelectorAll('article');
     const sample = [];
     for (let i = 0; i < articles.length && i < 10; i++) {
-      const sn = authorSN(articles[i]);
+      const entry = inspect(articles[i]);
       sample.push({
-        sn: sn,
-        primary: primaryStatusId(articles[i], sn),
+        sn: entry.sn,
+        primary: entry.id,
         hidden: articles[i].hasAttribute(HIDDEN_ATTR),
       });
     }
@@ -656,26 +764,33 @@ XTG.hide = (function (core) {
       placeholders: document.querySelectorAll('[' + PH_ATTR + ']').length,
       hiddenCells: document.querySelectorAll('[' + CELL_ATTR + ']').length,
       sample: sample,
-      hiddenTweets: Array.from(state.hiddenTweets),
-      hiddenAuthors: Array.from(state.hiddenAuthors),
+      hiddenTweets: Array.from(hiddenTweets),
+      hiddenAuthors: Array.from(hiddenAuthors),
+      hiddenAds: Array.from(hiddenAdKeys),
     };
     core.send('scan', summary);
     return JSON.stringify(summary);
   }
 
+  function snapshot() {
+    return {
+      hiddenTweets: Array.from(hiddenTweets),
+      hiddenAuthors: Array.from(hiddenAuthors),
+      hiddenAds: Array.from(hiddenAdKeys),
+    };
+  }
+
   return {
     apply: apply,
     clearMarks: clearMarks,
-    isMainArticle: isMainArticle,
+    inspect: inspect,
     scan: scan,
+    snapshot: snapshot,
     hideTweet: hideTweet,
     hideAd: hideAd,
     unhideTweet: unhideTweet,
     hideAuthor: hideAuthor,
     unhideAuthor: unhideAuthor,
-    authorSN: authorSN,
-    primaryStatusId: primaryStatusId,
-    isAdArticle: isAdArticle,
   };
 })(XTG);
 
@@ -684,6 +799,7 @@ XTG.api = (function (core) {
 
   const state = core.state;
   const send = core.send;
+  const page = core.pageWindow;
 
   const ENDPOINTS = {
     block: { create: '/i/api/1.1/blocks/create.json', destroy: '/i/api/1.1/blocks/destroy.json' },
@@ -703,6 +819,7 @@ XTG.api = (function (core) {
   };
   let timer = 0;
   let inFlight = false;
+  const blockedIds = new Set();
   const listeners = [];
 
   function headers() {
@@ -717,34 +834,47 @@ XTG.api = (function (core) {
     return h;
   }
 
+  function failure(label, error) {
+    const record = { label: label || '', ok: false, status: 0, error: error };
+    send('api', record);
+    return record;
+  }
+
   async function post(path, form, label) {
-    if (!state.auth) {
-      const missing = { label: label || '', error: 'no-auth' };
-      send('api', missing);
-      return missing;
-    }
+    if (!state.auth) return failure(label, 'no-auth');
     const url = new URL(path, location.origin).href;
     let res;
     try {
-      res = await core.nativeFetch(url, {
+      const init = {
         method: 'POST',
         credentials: 'include',
         headers: headers(),
         body: core.encodeForm(form),
-      });
+      };
+      res = await core.nativeFetch(url, typeof cloneInto === 'function' ? cloneInto(init, page) : init);
     } catch (e) {
-      const failed = { label: label || '', error: String(e) };
-      send('api', failed);
-      return failed;
+      return failure(label, String(e));
     }
     let text = '';
     try { text = await res.text(); } catch (e) {}
-    const record = { label: label || '', status: res.status, url: url, len: text.length };
+    const record = { label: label || '', ok: res.status >= 200 && res.status < 300, status: res.status, url: url, len: text.length };
     try {
       const parsed = JSON.parse(text);
       if (parsed && Array.isArray(parsed.errors)) record.errors = parsed.errors;
     } catch (e) {}
     send('api', record);
+    return record;
+  }
+
+  async function block(userId, screenName, reason) {
+    const record = await call('block', 'create', userId, screenName, reason || 'manual');
+    if (record && record.ok) blockedIds.add(String(userId));
+    return record;
+  }
+
+  async function unblock(userId, screenName) {
+    const record = await call('block', 'destroy', userId, screenName, 'manual');
+    if (record && record.ok) blockedIds.delete(String(userId));
     return record;
   }
 
@@ -825,9 +955,9 @@ XTG.api = (function (core) {
     inFlight = true;
     let record;
     try {
-      record = await call(job.action, 'create', job.userId, job.screenName, job.reason);
+      record = await block(job.userId, job.screenName, job.reason);
     } catch (e) {
-      record = { label: '', error: String(e) };
+      record = { label: '', ok: false, status: 0, error: String(e) };
     } finally {
       inFlight = false;
     }
@@ -835,15 +965,15 @@ XTG.api = (function (core) {
       pump();
       return;
     }
-    const status = record && typeof record.status === 'number' ? record.status : 0;
+    const status = record ? record.status : 0;
     const error = record && record.error ? String(record.error) : '';
     const authError = error === 'no-auth' || status === 401 || status === 403;
 
-    if (status >= 200 && status < 300) {
+    if (record && record.ok) {
       queue.items.shift();
       queue.stats.done += 1;
       queue.stats.lastStatus = status;
-      notify({ type: 'done', action: job.action, userId: job.userId, screenName: job.screenName, status: status });
+      notify({ type: 'done', userId: job.userId, screenName: job.screenName, status: status });
       pump();
       return;
     }
@@ -852,7 +982,7 @@ XTG.api = (function (core) {
       queue.paused = true;
       if (status) queue.stats.lastStatus = status;
       job.nextAt = 0;
-      notify({ type: 'paused', reason: 'auth', action: job.action, userId: job.userId, screenName: job.screenName, status: status, error: error });
+      notify({ type: 'paused', reason: 'auth', userId: job.userId, screenName: job.screenName, status: status, error: error });
       return;
     }
 
@@ -864,12 +994,12 @@ XTG.api = (function (core) {
         if (status === 429) {
           queue.paused = true;
           job.nextAt = 0;
-          notify({ type: 'paused', reason: 'rate-limit', action: job.action, userId: job.userId, screenName: job.screenName, status: status });
+          notify({ type: 'paused', reason: 'rate-limit', userId: job.userId, screenName: job.screenName, status: status });
           return;
         }
         queue.items.shift();
         queue.stats.failed += 1;
-        notify({ type: 'failed', action: job.action, userId: job.userId, screenName: job.screenName, status: status, error: error });
+        notify({ type: 'failed', userId: job.userId, screenName: job.screenName, status: status, error: error });
         pump();
         return;
       }
@@ -881,18 +1011,16 @@ XTG.api = (function (core) {
 
     queue.items.shift();
     queue.stats.failed += 1;
-    notify({ type: 'failed', action: job.action, userId: job.userId, screenName: job.screenName, status: status, error: error });
+    notify({ type: 'failed', userId: job.userId, screenName: job.screenName, status: status, error: error });
     pump();
   }
 
-  function enqueue(action, userId, screenName, reason) {
+  function enqueueBlock(userId, screenName, reason) {
     if (!userId) throw new Error('userId required');
-    if (!ENDPOINTS[action]) throw new Error('unknown action: ' + action);
     const uid = String(userId);
-    const existing = queue.items.some(function (it) { return it.action === action && it.userId === uid; });
-    if (existing) return queue.items.length;
+    if (blockedIds.has(uid)) return false;
+    if (queue.items.some(function (it) { return it.userId === uid; })) return false;
     queue.items.push({
-      action: action,
       userId: uid,
       screenName: screenName || '',
       reason: reason || '',
@@ -901,14 +1029,15 @@ XTG.api = (function (core) {
     });
     notify();
     pump();
-    return queue.items.length;
+    return true;
   }
 
   const api = {
     post: post,
-    block: function (userId, screenName) { return call('block', 'create', userId, screenName, 'manual'); },
-    unblock: function (userId, screenName) { return call('block', 'destroy', userId, screenName, 'manual'); },
-    enqueue: enqueue,
+    block: block,
+    unblock: unblock,
+    enqueueBlock: enqueueBlock,
+    blocked: function () { return Array.from(blockedIds); },
     queueStatus: queueStatus,
     onChange: function (fn) { listeners.push(fn); },
     setIntervalMs: function (ms) {
@@ -1194,6 +1323,39 @@ XTG.settings = (function () {
   };
 })();
 
+XTG.policy = (function (settings) {
+  'use strict';
+
+  const MAJORITY_SCORE = 3;
+
+  function resolve(cfg) {
+    const mode = cfg.mode;
+    const enabled = mode !== 'off';
+    const majority = enabled && !!cfg.majorityBlock;
+    const blockAll = mode === 'block';
+    const hideAll = mode === 'hide';
+    const recommend = mode === 'recommend';
+    return {
+      mode: mode,
+      enabled: enabled,
+      showChips: enabled,
+      hideAds: enabled && !!cfg.hidePromoted,
+      evaluateRules: enabled && (blockAll || hideAll || (recommend && majority)),
+      decide: function (weight) {
+        if (!enabled) return { hide: false, block: false };
+        const block = blockAll || (majority && weight >= MAJORITY_SCORE);
+        return { hide: block || hideAll, block: block };
+      },
+    };
+  }
+
+  function get() {
+    return resolve(settings.get());
+  }
+
+  return { get: get, resolve: resolve };
+})(XTG.settings);
+
 XTG.rules = (function () {
   'use strict';
 
@@ -1240,66 +1402,43 @@ XTG.rules = (function () {
 XTG.engine = (function (core, rules) {
   'use strict';
 
-  const blocked = new Set();
-
   function reasonLabel(reason) {
     return reason.title + (reason.weight > 1 ? '×' + reason.weight : '');
   }
 
-  function isForYouOp(op) {
-    return XTG.classify.isForYouOp(op);
-  }
-
   function blockAccount(user, reasons) {
     if (!user || !user.id) return false;
-    const authorId = String(user.id);
-    if (blocked.has(authorId)) return false;
-    blocked.add(authorId);
     try {
-      XTG.api.enqueue('block', authorId, user.sn, reasons.map(reasonLabel).join(' + '));
+      return XTG.api.enqueueBlock(String(user.id), user.sn, reasons.map(reasonLabel).join(' + '));
     } catch (e) {
-      blocked.delete(authorId);
-      throw e;
+      return false;
     }
-    return true;
   }
 
-  function unmarkBlocked(userId) {
-    return blocked.delete(String(userId));
-  }
-
-  XTG.api.onChange(function (status, event) {
-    if (event && event.type === 'failed' && event.action === 'block') unmarkBlocked(event.userId);
-  });
-
-  function onBatch(op, fresh) {
-    if (!isForYouOp(op) || !fresh || !fresh.length) return;
+  function onBatch(fresh) {
+    if (!fresh || !fresh.length) return;
+    const policy = XTG.policy.get();
+    if (!policy.enabled) return;
     const cfg = XTG.settings.get();
-    const mode = cfg.mode;
-    if (mode === 'off') return;
-    const majority = !!cfg.majorityBlock;
     const summary = { accounts: 0, posts: 0, ads: 0 };
 
     for (let i = 0; i < fresh.length; i++) {
       const tweet = fresh[i];
 
       if (tweet.promoted) {
-        if (cfg.hidePromoted) {
-          XTG.hide.hideAd(tweet.id);
-          summary.ads += 1;
-        }
+        if (policy.hideAds) summary.ads += 1;
         continue;
       }
-      if (mode === 'recommend' && !majority) continue;
+      if (!policy.evaluateRules) continue;
       const user = tweet.author;
       if (!user) continue;
       const verdict = rules.decide(user, cfg);
       if (!verdict.hit) continue;
-      const shouldBlock = mode === 'block' || (majority && verdict.weight >= 3);
-      if (shouldBlock) {
+      const action = policy.decide(verdict.weight);
+      if (action.block) {
         XTG.hide.hideTweet(tweet.id);
         if (blockAccount(user, verdict.reasons)) summary.accounts += 1;
-      } else if (mode === 'hide') {
+      } else if (action.hide) {
         XTG.hide.hideTweet(tweet.id);
         summary.posts += 1;
       }
@@ -1309,13 +1448,7 @@ XTG.engine = (function (core, rules) {
     XTG.ui.scheduleDecorate();
   }
 
-  return {
-    onBatch: onBatch,
-    isForYouOp: isForYouOp,
-    blocked: function () { return Array.from(blocked); },
-    clearBlocked: function () { blocked.clear(); return true; },
-    unmarkBlocked: unmarkBlocked,
-  };
+  return { onBatch: onBatch };
 })(XTG, XTG.rules);
 
 XTG.ui = (function (core, hide, api, settings, rules) {
@@ -1963,14 +2096,14 @@ XTG.ui = (function (core, hide, api, settings, rules) {
       return;
     }
     const rec = await api.block(user.id, sn);
-    if (!rec || rec.status < 200 || rec.status >= 300) {
+    if (!rec || !rec.ok) {
       toast('屏蔽失败（' + ((rec && (rec.status || rec.error)) || '未知') + '）');
       return;
     }
     hide.hideAuthor(sn);
     toast('已屏蔽 @' + sn, '撤销', function () {
       api.unblock(user.id, sn).then(function (rr) {
-        if (rr && rr.status >= 200 && rr.status < 300) {
+        if (rr && rr.ok) {
           hide.unhideAuthor(sn);
           toast('已取消屏蔽 @' + sn);
         } else {
@@ -2129,21 +2262,18 @@ XTG.ui = (function (core, hide, api, settings, rules) {
     }
   }
 
-  function findHandleAnchor(article, sn) {
-    const nodes = article.querySelectorAll('a, span');
-    const want = '@' + sn;
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      if (el.children.length > 0) continue;
-      if ((el.textContent || '').trim() !== want) continue;
-      const anchor = el.closest('a') || el;
-      if (anchor.closest('article') !== article) continue;
-      return anchor;
-    }
-    return null;
-  }
-
   function chipSlot(article, anchor) {
+    const caret = article.querySelector('[data-testid="caret"]');
+    if (caret && caret.closest('article') === article) {
+      let row = anchor.parentElement;
+      while (row && row !== article && !row.contains(caret)) row = row.parentElement;
+      if (row && row !== article) {
+        let right = caret;
+        while (right.parentElement && right.parentElement !== row) right = right.parentElement;
+        const slot = right.firstElementChild && right.firstElementChild.contains(caret) ? right.firstElementChild : right;
+        return { parent: slot, before: slot.firstElementChild, push: false, gapRight: true };
+      }
+    }
     const group = anchor.closest('.x-middot-group');
     if (group) {
       const row = group.parentElement;
@@ -2169,7 +2299,7 @@ XTG.ui = (function (core, hide, api, settings, rules) {
 
   function ensureChips(article, anchor, sn, user) {
     const cfg = settings.get();
-    if (cfg.mode === 'off' || !user) { dropChips(article); return; }
+    if (!user) { dropChips(article); return; }
     const slot = chipSlot(article, anchor);
     let chips = chipsMap.get(article);
     if (chips && (!chips.isConnected || chips.parentElement !== slot.parent)) {
@@ -2179,7 +2309,7 @@ XTG.ui = (function (core, hide, api, settings, rules) {
     if (!chips) {
       chips = document.createElement('span');
       chips.setAttribute('data-xtg-ui', 'chips');
-      chips.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;' + (slot.push ? 'margin-left:auto;' : '');
+      chips.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-shrink:0;' + (slot.push ? 'margin-left:auto;' : '') + (slot.gapRight ? 'margin-right:5px;' : '');
       if (slot.before) slot.parent.insertBefore(chips, slot.before);
       else slot.parent.appendChild(chips);
       chipsMap.set(article, chips);
@@ -2230,19 +2360,11 @@ XTG.ui = (function (core, hide, api, settings, rules) {
   }
 
   function decorateArticle(article) {
-    if (!hide.isMainArticle(article)) { dropChips(article); return; }
-    if (hide.isAdArticle(article)) { dropChips(article); return; }
-    if (settings.get().mode === 'off') { dropChips(article); return; }
-    const sn = hide.authorSN(article);
-    if (!sn) { dropChips(article); return; }
-
-    const ownId = hide.primaryStatusId(article, sn);
-    if (ownId && core.state.promotedIds.has(String(ownId))) { dropChips(article); return; }
-
-    const user = core.state.bySn.get(sn) || null;
-    const anchor = findHandleAnchor(article, sn);
-    if (!anchor) { dropChips(article); return; }
-    ensureChips(article, anchor, sn, user);
+    const entry = hide.inspect(article);
+    if (!entry.main || entry.adKey) { dropChips(article); return; }
+    if (!XTG.policy.get().showChips || !entry.sn || !entry.anchor) { dropChips(article); return; }
+    const user = core.state.bySn.get(entry.sn) || null;
+    ensureChips(article, entry.anchor, entry.sn, user);
   }
 
   function removeChips() {
@@ -2280,7 +2402,7 @@ XTG.ui = (function (core, hide, api, settings, rules) {
     settings.onChange(function (cfg) {
       if (api.queueStatus().intervalMs !== cfg.queueIntervalMs) api.setIntervalMs(cfg.queueIntervalMs);
       if (drawerOpen) syncDrawer();
-      if (cfg.mode === 'off') {
+      if (!XTG.policy.get().showChips) {
         if (popoverState) closePopover();
       } else if (popoverState) {
         renderPopover();
@@ -2343,6 +2465,7 @@ XTG.shell = (function (core, capture, hide, api) {
   let captureReport = null;
 
   function status() {
+    const hs = hide.snapshot();
     return {
       version: core.VERSION,
       batches: core.state.batches,
@@ -2350,12 +2473,13 @@ XTG.shell = (function (core, capture, hide, api) {
       duplicates: core.state.duplicates,
       skips: core.state.skips,
       authors: core.state.byAuthorId.size,
-      hiddenTweets: Array.from(core.state.hiddenTweets),
-      hiddenAuthors: Array.from(core.state.hiddenAuthors),
+      hiddenTweets: hs.hiddenTweets,
+      hiddenAuthors: hs.hiddenAuthors,
+      hiddenAds: hs.hiddenAds.length,
       promotedIds: core.state.promotedIds.size,
       mode: XTG.settings.get().mode,
       bySn: core.state.bySn.size,
-      autoBlocked: XTG.engine.blocked().length,
+      autoBlocked: api.blocked().length,
       bridgeError: core.bridgeError,
       capture: captureReport,
       hasAuth: !!core.state.auth,
@@ -2392,6 +2516,8 @@ XTG.shell = (function (core, capture, hide, api) {
     unhide: hide.unhideTweet,
     hideAuthor: hide.hideAuthor,
     unhideAuthor: hide.unhideAuthor,
+    inspect: hide.inspect,
+    snapshot: hide.snapshot,
     scan: hide.scan,
     apply: hide.apply,
     api: api,
